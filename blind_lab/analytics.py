@@ -90,6 +90,7 @@ def fetch_joined_results(
         d.decision_id, d.model_id, d.model_version, d.prompt_version,
         d.normalized_decision, d.strategy_tag, d.confidence,
         e.evaluation_id, e.evaluation_status, e.exit_reason,
+        e.entry_fill_price, e.evaluated_at_utc,
         e.gross_pnl, e.net_pnl, e.realized_r_multiple, e.ambiguity_flag
     FROM decision_records d
     JOIN test_cases t ON t.test_id = d.test_id
@@ -144,4 +145,48 @@ def generate_full_report(db: BlindLabDB, experiment_id: str | None = None) -> di
         "by_partition": partitions,
         "by_strategy": strategies,
         "by_model": models,
+    }
+
+
+def _summarize_six_columns(rows: list[dict[str, Any]], risk_per_trade_usd: float = 100.0) -> dict[str, Any]:
+    actionable = [r for r in rows if r["decision"] in ("BUY", "SELL") and r.get("exit_reason") != "DATA_INVALID"]
+    wins = [r for r in actionable if float(r["net_pnl"]) > 0]
+    losses = [r for r in actionable if float(r["net_pnl"]) < 0]
+    total_trades = len(actionable)
+    total_amount_usd = round(total_trades * risk_per_trade_usd, 2)
+    net_pnl = round(sum(float(r["net_pnl"]) for r in actionable), 2)
+    denom = len(wins) + len(losses)
+    win_rate_pct = round((len(wins) / denom) * 100.0, 1) if denom > 0 else 0.0
+    gross_win = sum(float(r["net_pnl"]) for r in wins)
+    gross_loss = abs(sum(float(r["net_pnl"]) for r in losses))
+    if gross_loss > 0:
+        pf_str = f"{gross_win / gross_loss:.2f}"
+    elif gross_win > 0:
+        pf_str = "INF"
+    else:
+        pf_str = "0.00"
+    return {
+        "total_amount_usd": total_amount_usd,
+        "net_pnl_usd": net_pnl,
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_pct": win_rate_pct,
+        "profit_loss_ratio": pf_str,
+        "total_cases": len(rows),
+        "hold_cases": sum(1 for r in rows if r["decision"] == "HOLD"),
+    }
+
+
+def compute_daily_and_alltime_table(
+    db: BlindLabDB,
+    *,
+    date_prefix_utc: str,
+    risk_per_trade_usd: float = 100.0,
+) -> dict[str, dict[str, Any]]:
+    """Compute Today vs All-Time 6-column summary matching the user's Arabic table layout."""
+    all_rows = fetch_joined_results(db)
+    today_rows = [r for r in all_rows if str(r.get("evaluated_at_utc", "")).startswith(date_prefix_utc)]
+    return {
+        "today": _summarize_six_columns(today_rows, risk_per_trade_usd=risk_per_trade_usd),
+        "all_time": _summarize_six_columns(all_rows, risk_per_trade_usd=risk_per_trade_usd),
     }

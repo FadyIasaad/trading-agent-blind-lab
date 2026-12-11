@@ -11,12 +11,21 @@ from typing import Any
 import yaml
 
 from blind_lab.ai_adapter import BlindAIAdapter
-from blind_lab.analytics import generate_full_report
+from blind_lab.analytics import compute_daily_and_alltime_table, generate_full_report
 from blind_lab.db import BlindLabDB, sha256_obj
 from blind_lab.evaluator import IndependentEvaluator
 from blind_lab.ingestion import fetch_yahoo_history, make_synthetic_bars, register_dataset
 from blind_lab.replay import BlindReplayController
-from blind_lab.telegram_bot import format_analytics_summary, send_training_telegram
+from blind_lab.telegram_bot import (
+    format_analytics_summary,
+    format_blind_case_message,
+    format_daily_table_arabic,
+    format_evaluation_result_message,
+    format_locked_decision_message,
+    render_daily_table_image,
+    send_training_photo,
+    send_training_telegram,
+)
 from blind_lab.validator import DecisionValidationError, DecisionValidator
 
 
@@ -150,7 +159,54 @@ def run_blind_experiment(
                 )
                 continue
 
-            evaluator.evaluate_committed_decision(decision_id=decision_id, full_df=norm_df)
+            dec_row = db.conn.execute(
+                "SELECT * FROM decision_records WHERE decision_id = ?", (decision_id,)
+            ).fetchone()
+            dec_side = str(payload.get("decision", "HOLD")).upper()
+
+            # Publish actionable tests individually to AI Training BEFORE evaluation
+            if dec_side in ("BUY", "SELL"):
+                send_training_telegram(format_blind_case_message(snap), channel="training")
+                send_training_telegram(
+                    format_locked_decision_message(
+                        test_id=snap.test_id,
+                        decision=dec_side,
+                        entry=dec_row["entry_price"],
+                        sl=dec_row["stop_loss"],
+                        tp=dec_row["take_profit"],
+                        rr=dec_row["risk_reward_verified"],
+                        confidence=float(dec_row["confidence"]),
+                        committed_at_utc=str(dec_row["committed_at_utc"]),
+                        decision_hash=str(dec_row["decision_hash"]),
+                    ),
+                    channel="training",
+                )
+
+            eval_id = evaluator.evaluate_committed_decision(decision_id=decision_id, full_df=norm_df)
+
+            if dec_side in ("BUY", "SELL"):
+                ev_row = db.conn.execute(
+                    """
+                    SELECT e.*, f.feedback_text
+                    FROM evaluation_records e
+                    LEFT JOIN feedback_records f ON f.evaluation_id = e.evaluation_id
+                    WHERE e.evaluation_id = ?
+                    """,
+                    (eval_id,),
+                ).fetchone()
+                send_training_telegram(
+                    format_evaluation_result_message(
+                        test_id=snap.test_id,
+                        original_decision=dec_side,
+                        exit_reason=str(ev_row["exit_reason"]),
+                        net_r=float(ev_row["realized_r_multiple"]),
+                        net_pnl_usd=float(ev_row["net_pnl"]),
+                        ambiguity_flag=int(ev_row["ambiguity_flag"]),
+                        evaluator_version=str(ev_row["evaluator_version"]),
+                        feedback_text=str(ev_row["feedback_text"] or ""),
+                    ),
+                    channel="evaluation",
+                )
             taken_cases += 1
 
     db.conn.execute(
@@ -158,9 +214,21 @@ def run_blind_experiment(
         (datetime.now(timezone.utc).isoformat(), exp_id),
     )
     db.conn.commit()
+
     report = generate_full_report(db, experiment_id=exp_id)
-    summary_text = format_analytics_summary(report)
-    send_training_telegram(summary_text, channel="evaluation")
+    risk_usd = float(exec_cfg["initial_capital_usd"]) * (float(exec_cfg["risk_per_trade_pct"]) / 100.0)
+    table_data = compute_daily_and_alltime_table(
+        db,
+        date_prefix_utc=now_utc[:10],
+        risk_per_trade_usd=risk_usd,
+    )
+    table_caption = format_daily_table_arabic(table_data)
+    table_img = render_daily_table_image(table_data, out_path="data/daily_summary_table.png")
+    if table_img and send_training_photo(table_img, caption=table_caption, channel="evaluation"):
+        pass
+    else:
+        send_training_telegram(table_caption, channel="evaluation")
+
     db.close()
     return report
 

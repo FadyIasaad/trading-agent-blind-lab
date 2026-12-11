@@ -254,3 +254,31 @@ def test_analytics_metrics_telegram_allowlist_and_end_to_end_demo(tmp_path: Path
         max_cases_per_symbol=8,
     )
     assert report["overall"]["total_cases"] == 8
+
+
+def test_daily_and_alltime_table_and_image_render(tmp_path: Path) -> None:
+    from blind_lab.analytics import compute_daily_and_alltime_table
+    from blind_lab.telegram_bot import format_daily_table_arabic, render_daily_table_image
+
+    db_file = tmp_path / "table_demo.db"
+    run_blind_experiment(
+        config_path="config/lab_config.yaml",
+        db_path=db_file,
+        synthetic_demo=True,
+        use_llm=False,
+        max_cases_per_symbol=6,
+    )
+    db = BlindLabDB(db_file)
+    from datetime import datetime, timezone
+
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    tbl = compute_daily_and_alltime_table(db, date_prefix_utc=today_prefix, risk_per_trade_usd=100.0)
+    db.close()
+
+    assert "today" in tbl and "all_time" in tbl
+    assert tbl["today"]["wins"] + tbl["today"]["losses"] <= tbl["all_time"]["wins"] + tbl["all_time"]["losses"]
+    caption = format_daily_table_arabic(tbl)
+    assert "اليوم" in caption and "بالكامل" in caption
+
+    img_path = render_daily_table_image(tbl, out_path=tmp_path / "summary.png")
+    assert img_path is not None and img_path.exists() and img_path.stat().st_size > 1000
