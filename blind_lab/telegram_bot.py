@@ -1,4 +1,4 @@
-"""Isolated 2-Channel Training & Evaluation Telegram Bot with Arabic 2-Row Summary Table Image."""
+"""Isolated 2-Channel Training & Evaluation Telegram Bot with Crisp English 2-Row Summary Table PNG."""
 
 from __future__ import annotations
 
@@ -27,11 +27,12 @@ def format_blind_case_message(snap: PointInTimeSnapshot) -> str:
     """Format AI Training message with ZERO future candles, dates, or outcome labels."""
     ind = snap.indicators
     return (
-        f"🧪 اختبار أعمى #{snap.test_id}\n"
-        f"الرمز المعمّى: {snap.display_instrument} | الفريم: {snap.timeframe}\n"
-        f"الشمعة: {snap.decision_time_label}\n"
-        f"الإغلاق: {ind['last_close']} | EMA20: {ind['ema20']} | EMA50: {ind['ema50']}\n"
-        f"RSI14: {ind['rsi14']} | السيولة: {ind['volume_ratio']}x"
+        f"BLIND TEST #{snap.test_id}\n"
+        f"Asset: {snap.display_instrument} | TF: {snap.timeframe} | Bar: {snap.decision_time_label}\n"
+        f"Regime: {ind.get('regime')} | Market: {ind.get('market_benchmark_regime')}\n"
+        f"Close: {ind['last_close']} | EMA20: {ind['ema20']} | EMA50: {ind['ema50']}\n"
+        f"RSI14: {ind['rsi14']} | MACD: {ind.get('macd_hist')} | Vol: {ind['volume_ratio']}x | "
+        f"Pattern: {ind.get('candle_pattern')}"
     )
 
 
@@ -46,13 +47,14 @@ def format_locked_decision_message(
     confidence: float,
     committed_at_utc: str,
     decision_hash: str,
+    strategy_tag: str = "",
+    model_id: str = "",
 ) -> str:
     return (
-        f"🔒 تثبيت القرار #{test_id}\n"
-        f"القرار: {decision} (ثقة {confidence:.0f}%)\n"
-        f"الدخول: {entry} | الوقف: {sl} | الهدف: {tp} | R:R = 1:{rr}\n"
-        f"وقت التثبيت: {committed_at_utc[:19]} UTC\n"
-        f"البصمة (Hash): {decision_hash[:12]}"
+        f"DECISION LOCKED #{test_id}\n"
+        f"Action: {decision} ({strategy_tag}) | Conf: {confidence:.0f}% | Model: {model_id}\n"
+        f"Entry: {entry} | SL: {sl} | TP: {tp} | R:R = 1:{rr}\n"
+        f"Committed: {committed_at_utc[:19]} UTC | Hash: {decision_hash[:12]}"
     )
 
 
@@ -67,13 +69,13 @@ def format_evaluation_result_message(
     evaluator_version: str,
     feedback_text: str,
 ) -> str:
-    icon = "✅" if net_pnl_usd > 0 else "❌" if net_pnl_usd < 0 else "➖"
-    amb_txt = " [شمعة مزدوجة: تم احتساب الوقف أولاً]" if ambiguity_flag else ""
+    icon = "WIN" if net_pnl_usd > 0 else "LOSS" if net_pnl_usd < 0 else "BE"
+    amb_txt = " [AMBIGUOUS: SL-first]" if ambiguity_flag else ""
     return (
-        f"{icon} نتيجة الاختبار #{test_id}\n"
-        f"القرار المثبت: {original_decision} -> النتيجة: {exit_reason}{amb_txt}\n"
-        f"صافي العائد: {net_r:+.2f}R (${net_pnl_usd:+.2f})\n"
-        f"التقييم: {feedback_text}"
+        f"[{icon}] TEST #{test_id}\n"
+        f"Decision: {original_decision} -> Exit: {exit_reason}{amb_txt}\n"
+        f"Net Result: {net_r:+.2f}R (${net_pnl_usd:+.2f}) | Eval: {evaluator_version}\n"
+        f"Note: {feedback_text}"
     )
 
 
@@ -116,21 +118,11 @@ def send_training_photo(image_path: str | Path, caption: str = "", *, channel: s
         return False
 
 
-def _shape_ar(text: str) -> str:
-    try:
-        import arabic_reshaper
-        from bidi.algorithm import get_display
-
-        return get_display(arabic_reshaper.reshape(text))
-    except Exception:
-        return text
-
-
 def render_daily_table_image(
     table_data: dict[str, dict[str, Any]],
     out_path: str | Path = "data/daily_summary_table.png",
 ) -> Path | None:
-    """Render 2-row orange-header Arabic summary table PNG matching the user's template."""
+    """Render crisp English 2-row orange-header summary table PNG (Today + All-Time)."""
     try:
         from PIL import Image, ImageDraw, ImageFont
     except Exception:
@@ -139,21 +131,21 @@ def render_daily_table_image(
     t = table_data["today"]
     a = table_data["all_time"]
 
-    width, height = 1440, 260
+    width, height = 1440, 270
     img = Image.new("RGB", (width, height), "#FFFFFF")
     draw = ImageDraw.Draw(img)
 
     font_path = None
     for candidate in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
     ):
         if Path(candidate).exists():
             font_path = candidate
             break
-    font_hdr = ImageFont.truetype(font_path, 17) if font_path else ImageFont.load_default()
-    font_val = ImageFont.truetype(font_path, 22) if font_path else ImageFont.load_default()
+    font_hdr = ImageFont.truetype(font_path, 16) if font_path else ImageFont.load_default()
+    font_val = ImageFont.truetype(font_path, 24) if font_path else ImageFont.load_default()
 
     col_w = width // 6
     orange = "#C84B00"
@@ -161,30 +153,27 @@ def render_daily_table_image(
     black = "#111111"
 
     def draw_row_pair(y_top: int, headers: list[str], values: list[str]) -> None:
-        # Orange header row (y_top to y_top + 48)
-        draw.rectangle([0, y_top, width, y_top + 48], fill=orange, outline=black, width=2)
-        # White value row (y_top + 48 to y_top + 108)
-        draw.rectangle([0, y_top + 48, width, y_top + 108], fill="#FFFFFF", outline=black, width=2)
+        draw.rectangle([0, y_top, width, y_top + 52], fill=orange, outline=black, width=2)
+        draw.rectangle([0, y_top + 52, width, y_top + 114], fill="#FFFFFF", outline=black, width=2)
         for idx in range(6):
-            # RTL order: col 0 on right -> col 5 on left
-            x1 = width - (idx + 1) * col_w
-            x2 = width - idx * col_w
-            draw.rectangle([x1, y_top, x2, y_top + 48], outline=black, width=2)
-            draw.rectangle([x1, y_top + 48, x2, y_top + 108], outline=black, width=2)
+            x1 = idx * col_w
+            x2 = (idx + 1) * col_w
+            draw.rectangle([x1, y_top, x2, y_top + 52], outline=black, width=2)
+            draw.rectangle([x1, y_top + 52, x2, y_top + 114], outline=black, width=2)
             cx = (x1 + x2) // 2
-            draw.text((cx, y_top + 24), _shape_ar(headers[idx]), fill="#FFFFFF", font=font_hdr, anchor="mm")
+            draw.text((cx, y_top + 26), headers[idx], fill="#FFFFFF", font=font_hdr, anchor="mm")
             val_color = (
                 "#0B7A3B" if values[idx].startswith("+$") else "#B91C1C" if values[idx].startswith("-$") else black
             )
-            draw.text((cx, y_top + 78), values[idx], fill=val_color, font=font_val, anchor="mm")
+            draw.text((cx, y_top + 83), values[idx], fill=val_color, font=font_val, anchor="mm")
 
     headers_today = [
-        "إجمالي مبلغ الصفقات اليوم",
-        "مبلغ الربح أو الخسارة اليوم",
-        "عدد الصفقات الرابحة اليوم",
-        "عدد الصفقات الخاسرة اليوم",
-        "نسبة الرابحة للخاسرة اليوم",
-        "نسبة الربح للخسارة اليوم",
+        "Total Risked Today",
+        "Net P/L Today",
+        "Wins Today",
+        "Losses Today",
+        "Win Rate Today",
+        "Profit/Loss Ratio Today",
     ]
     vals_today = [
         f"${t['total_amount_usd']:.0f}",
@@ -196,12 +185,12 @@ def render_daily_table_image(
     ]
 
     headers_all = [
-        "إجمالي مبلغ الصفقات بالكامل",
-        "مبلغ الربح أو الخسارة بالكامل",
-        "عدد الصفقات الرابحة بالكامل",
-        "عدد الصفقات الخاسرة بالكامل",
-        "نسبة الرابحة للخاسرة بالكامل",
-        "نسبة الربح للخسارة بالكامل",
+        "Total Risked All-Time",
+        "Net P/L All-Time",
+        "Wins All-Time",
+        "Losses All-Time",
+        "Win Rate All-Time",
+        "Profit/Loss Ratio All-Time",
     ]
     vals_all = [
         f"${a['total_amount_usd']:.0f}",
@@ -213,8 +202,8 @@ def render_daily_table_image(
     ]
 
     draw_row_pair(0, headers_today, vals_today)
-    draw.rectangle([0, 108, width, 152], fill=gold)
-    draw_row_pair(152, headers_all, vals_all)
+    draw.rectangle([0, 114, width, 156], fill=gold)
+    draw_row_pair(156, headers_all, vals_all)
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -222,17 +211,15 @@ def render_daily_table_image(
     return out
 
 
-def format_daily_table_arabic(table_data: dict[str, dict[str, Any]]) -> str:
+def format_daily_table_caption(table_data: dict[str, dict[str, Any]], cycle_trades: int = 10) -> str:
     t = table_data["today"]
     a = table_data["all_time"]
     return (
-        "📊 التقرير اليومي للمختبر الأعمى (10:00 مساءً)\n\n"
-        f"📅 اليوم: صفقات {t['wins'] + t['losses']} (ربح {t['wins']} / خسارة {t['losses']}) | "
-        f"المبلغ ${t['total_amount_usd']:.0f} | الصافي {t['net_pnl_usd']:+.2f}$ | "
-        f"نسبة النجاح {t['win_rate_pct']:.1f}% | الربح/الخسارة {t['profit_loss_ratio']}\n"
-        f"🗂️ بالكامل: صفقات {a['wins'] + a['losses']} (ربح {a['wins']} / خسارة {a['losses']}) | "
-        f"المبلغ ${a['total_amount_usd']:.0f} | الصافي {a['net_pnl_usd']:+.2f}$ | "
-        f"نسبة النجاح {a['win_rate_pct']:.1f}% | الربح/الخسارة {a['profit_loss_ratio']}"
+        f"BLIND LAB REPORT ({cycle_trades} Trades Cycle Completed)\n\n"
+        f"Today: {t['wins']}W / {t['losses']}L | Risked ${t['total_amount_usd']:.0f} | "
+        f"Net {t['net_pnl_usd']:+.2f}$ | WR {t['win_rate_pct']:.1f}% | PF {t['profit_loss_ratio']}\n"
+        f"All-Time: {a['wins']}W / {a['losses']}L | Risked ${a['total_amount_usd']:.0f} | "
+        f"Net {a['net_pnl_usd']:+.2f}$ | WR {a['win_rate_pct']:.1f}% | PF {a['profit_loss_ratio']}"
     )
 
 
@@ -240,7 +227,7 @@ def format_analytics_summary(report: dict[str, Any]) -> str:
     ov = report["overall"]
     pf = "INF" if ov["profit_factor"] == float("inf") else ov["profit_factor"]
     return (
-        "📊 BLIND LAB PERFORMANCE SUMMARY\n"
+        "BLIND LAB PERFORMANCE SUMMARY\n"
         f"Total Cases: {ov['total_cases']} (Actionable: {ov['actionable_trades']}, "
         f"HOLD: {ov['hold_decisions']}, Ambiguous: {ov['ambiguous_cases']})\n"
         f"Win Rate (excl. BE): {ov['win_rate_excl_breakeven_pct']}% | Profit Factor: {pf}\n"

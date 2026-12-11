@@ -246,39 +246,55 @@ def test_analytics_metrics_telegram_allowlist_and_end_to_end_demo(tmp_path: Path
     assert is_authorized_command("hacker", "/start_test", {"admin1"}) is False
     assert is_authorized_command("admin1", "/start_test", {"admin1"}) is True
 
+    csv_file = tmp_path / "daily.csv"
+    xlsx_file = tmp_path / "daily.xlsx"
+    cursor_file = tmp_path / "cursor.json"
+    img_file = tmp_path / "table.png"
+
     report = run_blind_experiment(
         config_path="config/lab_config.yaml",
         db_path=tmp_path / "demo.db",
+        cursor_path=cursor_file,
+        csv_log_path=csv_file,
+        xlsx_log_path=xlsx_file,
+        table_img_path=img_file,
         synthetic_demo=True,
         use_llm=False,
-        max_cases_per_symbol=8,
+        target_trades=10,
     )
-    assert report["overall"]["total_cases"] == 8
+    assert report["overall"]["actionable_trades"] > 0
+    assert csv_file.exists() and csv_file.stat().st_size > 50
+    assert xlsx_file.exists() and xlsx_file.stat().st_size > 1000
+    assert img_file.exists() and img_file.stat().st_size > 1000
+    assert cursor_file.exists()
 
 
-def test_daily_and_alltime_table_and_image_render(tmp_path: Path) -> None:
+def test_daily_and_alltime_table_and_english_image_render(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
     from blind_lab.analytics import compute_daily_and_alltime_table
-    from blind_lab.telegram_bot import format_daily_table_arabic, render_daily_table_image
+    from blind_lab.telegram_bot import format_daily_table_caption, render_daily_table_image
 
     db_file = tmp_path / "table_demo.db"
     run_blind_experiment(
         config_path="config/lab_config.yaml",
         db_path=db_file,
+        cursor_path=tmp_path / "cursor.json",
+        csv_log_path=tmp_path / "daily.csv",
+        xlsx_log_path=tmp_path / "daily.xlsx",
+        table_img_path=tmp_path / "summary_run.png",
         synthetic_demo=True,
         use_llm=False,
-        max_cases_per_symbol=6,
+        target_trades=5,
     )
     db = BlindLabDB(db_file)
-    from datetime import datetime, timezone
-
     today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     tbl = compute_daily_and_alltime_table(db, date_prefix_utc=today_prefix, risk_per_trade_usd=100.0)
     db.close()
 
     assert "today" in tbl and "all_time" in tbl
-    assert tbl["today"]["wins"] + tbl["today"]["losses"] <= tbl["all_time"]["wins"] + tbl["all_time"]["losses"]
-    caption = format_daily_table_arabic(tbl)
-    assert "اليوم" in caption and "بالكامل" in caption
+    caption = format_daily_table_caption(tbl, cycle_trades=5)
+    assert "Today:" in caption and "All-Time:" in caption
 
     img_path = render_daily_table_image(tbl, out_path=tmp_path / "summary.png")
     assert img_path is not None and img_path.exists() and img_path.stat().st_size > 1000

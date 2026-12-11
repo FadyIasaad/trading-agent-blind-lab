@@ -1,9 +1,11 @@
 experiment:
-  name: "Blind-Replay-v1"
+  name: "Blind-Replay-v2-Institutional"
   timeframe: "1h"
-  instruments: ["SPY", "QQQ", "NVDA", "AAPL", "MSFT"]
+  instruments: ["SPY", "QQQ", "NVDA", "AAPL", "MSFT", "AMD", "META", "AMZN", "TSLA", "GOOGL"]
   warmup_bars: 60
-  decision_interval_bars: 4
+  decision_interval_bars: 3
+  target_actionable_trades_per_run: 10
+  max_scan_bars_per_run: 120
   anonymize_symbols_and_dates: true
   allow_overlapping_cases: false
 
@@ -24,7 +26,7 @@ execution_rules:
 
 ai:
   model_id: "gemini-2.5-flash"
-  prompt_version: "blind-prompt-v1.0"
+  prompt_version: "blind-institutional-v2.0"
   timeout_seconds: 20
-  min_rr: 1.2
-  max_risk_pct: 3.0
+  min_rr: 1.5
+  max_risk_pct: 2.5

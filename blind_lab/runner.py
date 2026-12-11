@@ -1,13 +1,15 @@
-"""End-to-End Chronological Blind Historical Replay Runner."""
+"""End-to-End 15-Minute Continuous Blind Historical Replay Runner (10 Actionable Trades/Cycle)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import yaml
 
 from blind_lab.ai_adapter import BlindAIAdapter
@@ -15,11 +17,13 @@ from blind_lab.analytics import compute_daily_and_alltime_table, generate_full_r
 from blind_lab.db import BlindLabDB, sha256_obj
 from blind_lab.evaluator import IndependentEvaluator
 from blind_lab.ingestion import fetch_yahoo_history, make_synthetic_bars, register_dataset
+from blind_lab.learning import build_learning_dataset
 from blind_lab.replay import BlindReplayController
+from blind_lab.reporting import export_daily_performance_sheets
 from blind_lab.telegram_bot import (
     format_analytics_summary,
     format_blind_case_message,
-    format_daily_table_arabic,
+    format_daily_table_caption,
     format_evaluation_result_message,
     format_locked_decision_message,
     render_daily_table_image,
@@ -29,13 +33,31 @@ from blind_lab.telegram_bot import (
 from blind_lab.validator import DecisionValidationError, DecisionValidator
 
 
+def _load_cursor(cursor_path: Path) -> dict[str, int]:
+    if not cursor_path.exists():
+        return {}
+    try:
+        return json.loads(cursor_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_cursor(cursor_path: Path, data: dict[str, int]) -> None:
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
 def run_blind_experiment(
     *,
     config_path: str | Path = "config/lab_config.yaml",
     db_path: str | Path = "data/blind_lab.db",
+    cursor_path: str | Path = "data/replay_cursor.json",
+    csv_log_path: str | Path = "data/daily_performance_log.csv",
+    xlsx_log_path: str | Path = "data/daily_performance_log.xlsx",
+    table_img_path: str | Path = "data/daily_summary_table.png",
     synthetic_demo: bool = False,
     use_llm: bool = True,
-    max_cases_per_symbol: int = 10,
+    target_trades: int = 10,
 ) -> dict[str, Any]:
     with Path(config_path).open("r", encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle)
@@ -60,16 +82,20 @@ def run_blind_experiment(
             exp_id,
             f"batch_{now_utc[:10]}",
             exp_cfg["name"],
-            "Chronological blind historical replay",
+            f"Continuous blind replay ({target_trades} actionable trades/cycle)",
             "RUNNING",
             now_utc,
             now_utc,
-            "1.0",
+            "2.0",
             config_hash,
-            f"every_{exp_cfg['decision_interval_bars']}_bars",
+            f"rolling_cursor_every_{exp_cfg['decision_interval_bars']}_bars",
         ),
     )
     db.conn.commit()
+
+    # Load approved experience notes strictly from non-HOLDOUT past evaluations
+    learning_bundle = build_learning_dataset(db, allowed_partitions=("DEV", "VAL"), max_notes=10)
+    learning_notes: list[str] = learning_bundle["notes"]
 
     replay = BlindReplayController(
         db,
@@ -84,8 +110,8 @@ def run_blind_experiment(
     )
     validator = DecisionValidator(
         db,
-        min_rr=float(ai_cfg.get("min_rr", 1.2)),
-        max_risk_pct=float(ai_cfg.get("max_risk_pct", 3.0)),
+        min_rr=float(ai_cfg.get("min_rr", 1.5)),
+        max_risk_pct=float(ai_cfg.get("max_risk_pct", 2.5)),
     )
     evaluator = IndependentEvaluator(
         db,
@@ -97,16 +123,36 @@ def run_blind_experiment(
         risk_per_trade_pct=float(exec_cfg["risk_per_trade_pct"]),
     )
 
-    symbols = ["SYNTH_01"] if synthetic_demo else list(exp_cfg["instruments"])
+    symbols = ["SYNTH_01", "SYNTH_02"] if synthetic_demo else list(exp_cfg["instruments"])
     warmup = int(exp_cfg["warmup_bars"])
     step = int(exp_cfg["decision_interval_bars"])
     max_hold = int(exec_cfg["max_hold_bars"])
+    max_scan = int(exp_cfg.get("max_scan_bars_per_run", 120))
+
+    # Fetch broader market benchmark (SPY) once for causal market context
+    bench_df: pd.DataFrame | None = None
+    if synthetic_demo:
+        bench_df = make_synthetic_bars("BENCH", bars=260, seed=99)
+    else:
+        bench_df = fetch_yahoo_history("SPY", interval=exp_cfg["timeframe"], range_period="1y")
+
+    c_path = Path(cursor_path)
+    cursor_map = _load_cursor(c_path)
+    actionable_completed = 0
+    scanned_total = 0
 
     for idx, sym in enumerate(symbols, start=1):
+        if actionable_completed >= target_trades or scanned_total >= max_scan:
+            break
+
         raw_df = (
-            make_synthetic_bars(sym, bars=200, seed=42 + idx)
+            make_synthetic_bars(sym, bars=260, seed=42 + idx)
             if synthetic_demo
-            else fetch_yahoo_history(sym, interval=exp_cfg["timeframe"], range_period="1y")
+            else (
+                bench_df
+                if sym == "SPY" and bench_df is not None
+                else fetch_yahoo_history(sym, interval=exp_cfg["timeframe"], range_period="1y")
+            )
         )
         if raw_df is None or len(raw_df) < warmup + max_hold + 5:
             continue
@@ -120,11 +166,18 @@ def run_blind_experiment(
             raw_df=raw_df,
         )
 
-        taken_cases = 0
-        for bar_i in range(warmup, len(norm_df) - max_hold - 1, step):
-            if taken_cases >= max_cases_per_symbol:
-                break
+        max_bar_idx = len(norm_df) - max_hold - 1
+        start_bar = int(cursor_map.get(sym, warmup))
+        if start_bar >= max_bar_idx:
+            start_bar = warmup
+
+        bar_i = start_bar
+        while bar_i < max_bar_idx and actionable_completed < target_trades and scanned_total < max_scan:
             cutoff_ts = norm_df.iloc[bar_i]["timestamp"]
+            bar_i += step
+            scanned_total += 1
+            cursor_map[sym] = bar_i
+
             snap = replay.build_snapshot(
                 experiment_id=exp_id,
                 dataset_id=dataset_id,
@@ -134,13 +187,18 @@ def run_blind_experiment(
                 cutoff_ts=cutoff_ts,
                 lookback_bars=warmup,
                 asset_alias=f"ASSET_{idx:02d}",
+                benchmark_df=bench_df,
             )
-            model_used, raw_resp, payload = ai.get_decision(snap, use_llm=use_llm)
+            model_used, raw_resp, payload = ai.get_decision(
+                snap,
+                use_llm=use_llm,
+                learning_notes=learning_notes,
+            )
             try:
                 decision_id = validator.validate_and_commit(
                     snap=snap,
                     model_id=model_used,
-                    model_version="v1.0",
+                    model_version="v2.0",
                     prompt_version=ai_cfg["prompt_version"],
                     raw_response=raw_resp,
                     payload=payload,
@@ -150,7 +208,7 @@ def run_blind_experiment(
                 db.log_audit_event(
                     audit_event_id=f"aud_{uuid.uuid4().hex[:10]}",
                     actor_type="VALIDATOR",
-                    actor_id="validator-v1",
+                    actor_id="validator-v2",
                     event_type="DECISION_REJECTED",
                     entity_type="test_case",
                     entity_id=snap.test_id,
@@ -164,7 +222,6 @@ def run_blind_experiment(
             ).fetchone()
             dec_side = str(payload.get("decision", "HOLD")).upper()
 
-            # Publish actionable tests individually to AI Training BEFORE evaluation
             if dec_side in ("BUY", "SELL"):
                 send_training_telegram(format_blind_case_message(snap), channel="training")
                 send_training_telegram(
@@ -178,6 +235,8 @@ def run_blind_experiment(
                         confidence=float(dec_row["confidence"]),
                         committed_at_utc=str(dec_row["committed_at_utc"]),
                         decision_hash=str(dec_row["decision_hash"]),
+                        strategy_tag=str(dec_row["strategy_tag"]),
+                        model_id=str(dec_row["model_id"]),
                     ),
                     channel="training",
                 )
@@ -185,6 +244,7 @@ def run_blind_experiment(
             eval_id = evaluator.evaluate_committed_decision(decision_id=decision_id, full_df=norm_df)
 
             if dec_side in ("BUY", "SELL"):
+                actionable_completed += 1
                 ev_row = db.conn.execute(
                     """
                     SELECT e.*, f.feedback_text
@@ -207,7 +267,8 @@ def run_blind_experiment(
                     ),
                     channel="evaluation",
                 )
-            taken_cases += 1
+
+    _save_cursor(c_path, cursor_map)
 
     db.conn.execute(
         "UPDATE experiments SET status = 'COMPLETED', completed_at_utc = ? WHERE experiment_id = ?",
@@ -217,17 +278,27 @@ def run_blind_experiment(
 
     report = generate_full_report(db, experiment_id=exp_id)
     risk_usd = float(exec_cfg["initial_capital_usd"]) * (float(exec_cfg["risk_per_trade_pct"]) / 100.0)
+
+    # Export Daily Performance Sheet (CSV + Excel .xlsx) saved in repo
+    export_daily_performance_sheets(
+        db,
+        csv_path=csv_log_path,
+        xlsx_path=xlsx_log_path,
+        risk_per_trade_usd=risk_usd,
+    )
+
+    # Auto-send crisp English 2-row PNG table immediately after finishing the 10-trade task
     table_data = compute_daily_and_alltime_table(
         db,
         date_prefix_utc=now_utc[:10],
         risk_per_trade_usd=risk_usd,
     )
-    table_caption = format_daily_table_arabic(table_data)
-    table_img = render_daily_table_image(table_data, out_path="data/daily_summary_table.png")
-    if table_img and send_training_photo(table_img, caption=table_caption, channel="evaluation"):
+    caption = format_daily_table_caption(table_data, cycle_trades=actionable_completed)
+    img_path = render_daily_table_image(table_data, out_path=table_img_path)
+    if img_path and send_training_photo(img_path, caption=caption, channel="evaluation"):
         pass
     else:
-        send_training_telegram(table_caption, channel="evaluation")
+        send_training_telegram(caption, channel="evaluation")
 
     db.close()
     return report
@@ -237,13 +308,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run Blind Historical Trading Experiment")
     parser.add_argument("--synthetic-demo", action="store_true", help="Run offline deterministic demo")
     parser.add_argument("--no-llm", action="store_true", help="Use deterministic baseline only")
-    parser.add_argument("--max-cases", type=int, default=10, help="Max cases per instrument")
+    parser.add_argument("--target-trades", type=int, default=10, help="Target actionable trades per cycle")
     args = parser.parse_args()
 
     report = run_blind_experiment(
         synthetic_demo=args.synthetic_demo,
         use_llm=not args.no_llm,
-        max_cases_per_symbol=args.max_cases,
+        target_trades=args.target_trades,
     )
     print(format_analytics_summary(report))
     return 0

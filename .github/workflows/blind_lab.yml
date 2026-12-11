@@ -6,14 +6,18 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Daily 10:00 PM Egypt Time (20:00 UTC)
-    - cron: "0 20 * * *"
+    # Continuous loop every 15 minutes (10 actionable trades per cycle + auto report)
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
-      max_cases:
-        description: "Max blind test cases per instrument"
+      target_trades:
+        description: "Target actionable trades per cycle"
         required: false
-        default: "8"
+        default: "10"
+
+concurrency:
+  group: blind-lab-loop
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -35,6 +39,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     needs: test-and-lint
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,7 +47,7 @@ jobs:
           python-version: "3.11"
           cache: "pip"
       - run: pip install -r requirements.txt
-      - name: Run Blind Replay Experiment & 10 PM Summary
+      - name: Run 10-Trade Blind Replay Cycle & Auto Report
         env:
           TRAINING_TELEGRAM_BOT_TOKEN: ${{ secrets.TRAINING_TELEGRAM_BOT_TOKEN }}
           AI_TRAINING_CHAT_ID: ${{ secrets.AI_TRAINING_CHAT_ID }}
@@ -51,15 +56,15 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
-        run: python -m blind_lab.runner --max-cases "${{ github.event.inputs.max_cases || '8' }}"
-      - name: Persist Blind Lab Database
+        run: python -m blind_lab.runner --target-trades "${{ github.event.inputs.target_trades || '10' }}"
+      - name: Persist Blind Lab DB, Cursor, & Daily Excel/CSV Sheets
         if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/
           if ! git diff --cached --quiet; then
-            git commit -m "chore(lab): persist blind_lab.db results"
+            git commit -m "chore(lab): update blind_lab DB, cursor, and daily performance sheets"
             git pull --rebase
             git push
           fi
