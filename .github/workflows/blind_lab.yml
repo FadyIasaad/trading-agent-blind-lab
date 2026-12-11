@@ -1,0 +1,51 @@
+name: Blind Historical Lab CI & Replay
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      max_cases:
+        description: "Max blind test cases per instrument"
+        required: false
+        default: "8"
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+      - run: ruff check .
+      - run: pytest -v
+
+  run-blind-replay:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test-and-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+      - name: Run Blind Replay Experiment
+        env:
+          TRAINING_TELEGRAM_BOT_TOKEN: ${{ secrets.TRAINING_TELEGRAM_BOT_TOKEN }}
+          AI_TRAINING_CHAT_ID: ${{ secrets.AI_TRAINING_CHAT_ID }}
+          PERF_EVAL_CHAT_ID: ${{ secrets.PERF_EVAL_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+        run: python -m blind_lab.runner --max-cases "${{ github.event.inputs.max_cases }}"
