@@ -85,7 +85,7 @@ class IndependentEvaluator:
                 slippage_cost=0.0,
                 ambiguity_flag=0,
                 evidence={"reason": "no_future_bars"},
-                feedback_text="لا توجد شموع مستقبلية كافية لتقييم القرار.",
+                feedback_text="Insufficient future bars available to evaluate this decision.",
             )
 
         # Evaluate HOLD decisions separately (opportunity tracking, not counted as winning trade)
@@ -110,7 +110,7 @@ class IndependentEvaluator:
                 slippage_cost=0.0,
                 ambiguity_flag=0,
                 evidence={"hold_horizon_move_pct": move_pct, "bars_observed": len(horizon)},
-                feedback_text=f"تمت مراقبة قرار الانتظار (HOLD): تحرك السعر {move_pct:+.2f}% خلال أفق المراقبة.",
+                feedback_text=f"HOLD observed: price moved {move_pct:+.2f}% over evaluation horizon.",
             )
 
         sl = float(norm["stop_loss"])
@@ -195,8 +195,8 @@ class IndependentEvaluator:
         r_mult = round(net_pnl / max(1e-4, risk_usd), 4)
 
         feedback = (
-            f"نتيجة {exit_reason} بعائد صافي {r_mult:+.2f}R (${net_pnl:+.2f})."
-            + (" [تنبيه: شمعة مزدوجة حُسبت بالوقف أولاً]" if ambiguity_flag else "")
+            f"Exit {exit_reason} with net {r_mult:+.2f}R (${net_pnl:+.2f})."
+            + (" [Ambiguous bar: SL-first policy applied]" if ambiguity_flag else "")
         )
         return self._persist_evaluation(
             decision_id=decision_id,

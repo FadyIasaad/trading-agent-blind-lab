@@ -8,6 +8,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from blind_lab.ai_adapter import BlindAIAdapter
 from blind_lab.analytics import compute_metrics_from_rows
 from blind_lab.db import BlindLabDB
 from blind_lab.evaluator import CommitBeforeRevealError, IndependentEvaluator
@@ -223,6 +224,38 @@ def test_validator_rejects_invalid_rr_and_holdout_learning_blocked(tmp_path: Pat
             },
             config_hash="cfg",
         )
+
+    # Verify sanitizer repairs LLM SL/TP/R:R rounding drift cleanly
+    adapter = BlindAIAdapter(min_rr=1.5, max_risk_pct=2.5, max_provider_failures=2)
+    fixed = adapter._sanitize_decision_payload(
+        {
+            "decision": "BUY",
+            "entry_price": snap.indicators["last_close"],
+            "stop_loss": snap.indicators["last_close"] * 0.90,
+            "take_profit": snap.indicators["last_close"] * 1.005,
+            "risk_reward": 9.9,
+            "confidence": 75,
+            "strategy_tag": "TREND_PULLBACK",
+            "reasoning": "Testing sanitizer.",
+        },
+        snap,
+    )
+    dec_id = DecisionValidator(db, min_rr=1.5, max_risk_pct=2.5).validate_and_commit(
+        snap=snap,
+        model_id="m1",
+        model_version="v2.2",
+        prompt_version="p2.2",
+        raw_response="{}",
+        payload=fixed,
+        config_hash="cfg",
+    )
+    assert dec_id.startswith("dec_")
+
+    # Verify provider circuit breaker trips after max_provider_failures
+    adapter._record_provider_failure("gemini", "Timeout")
+    assert "gemini" not in adapter._provider_disabled
+    adapter._record_provider_failure("gemini", "Timeout")
+    assert "gemini" in adapter._provider_disabled
     db.close()
 
 
@@ -262,7 +295,7 @@ def test_analytics_metrics_telegram_allowlist_and_end_to_end_demo(tmp_path: Path
         use_llm=False,
         target_trades=10,
     )
-    assert report["overall"]["actionable_trades"] > 0
+    assert report["overall"]["actionable_trades"] == 10
     assert csv_file.exists() and csv_file.stat().st_size > 50
     assert xlsx_file.exists() and xlsx_file.stat().st_size > 1000
     assert img_file.exists() and img_file.stat().st_size > 1000

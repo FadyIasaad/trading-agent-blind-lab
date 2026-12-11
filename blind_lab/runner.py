@@ -1,9 +1,10 @@
-"""End-to-End 15-Minute Continuous Blind Historical Replay Runner (10 Actionable Trades/Cycle)."""
+"""End-to-End 15-Minute Continuous Blind Historical Replay Runner (v2.2: Fast, Timeout-Proof 10-Trade Cycle)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +19,7 @@ from blind_lab.db import BlindLabDB, sha256_obj
 from blind_lab.evaluator import IndependentEvaluator
 from blind_lab.ingestion import fetch_yahoo_history, make_synthetic_bars, register_dataset
 from blind_lab.learning import build_learning_dataset
-from blind_lab.replay import BlindReplayController
+from blind_lab.replay import BlindReplayController, compute_point_in_time_indicators
 from blind_lab.reporting import export_daily_performance_sheets
 from blind_lab.telegram_bot import (
     format_analytics_summary,
@@ -47,6 +48,34 @@ def _save_cursor(cursor_path: Path, data: dict[str, int]) -> None:
     cursor_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _passes_causal_prefilter(
+    prefix_df: pd.DataFrame,
+    benchmark_prefix_df: pd.DataFrame | None = None,
+) -> bool:
+    """Fast strictly-causal (<= T) activity filter so quiet bars do not waste LLM calls."""
+    if len(prefix_df) < 30:
+        return False
+    ind = compute_point_in_time_indicators(prefix_df, benchmark_prefix_df=benchmark_prefix_df)
+    regime = str(ind.get("regime", "RANGE_CHOP"))
+    rsi = float(ind.get("rsi14", 50.0))
+    bb_pos = float(ind.get("bb_pos", 0.5))
+    vol_ratio = float(ind.get("volume_ratio", 1.0))
+    roc10 = abs(float(ind.get("roc10_pct", 0.0)))
+    pattern = str(ind.get("candle_pattern", "NEUTRAL"))
+
+    if regime in ("STRONG_UPTREND", "STRONG_DOWNTREND"):
+        return True
+    if rsi <= 36.0 or rsi >= 64.0:
+        return True
+    if bb_pos <= 0.15 or bb_pos >= 0.85:
+        return True
+    if vol_ratio >= 1.25 or roc10 >= 1.2:
+        return True
+    if pattern not in ("NEUTRAL", "INSIDE_BAR"):
+        return True
+    return False
+
+
 def run_blind_experiment(
     *,
     config_path: str | Path = "config/lab_config.yaml",
@@ -59,6 +88,7 @@ def run_blind_experiment(
     use_llm: bool = True,
     target_trades: int = 10,
 ) -> dict[str, Any]:
+    run_start = time.monotonic()
     with Path(config_path).open("r", encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle)
 
@@ -82,13 +112,13 @@ def run_blind_experiment(
             exp_id,
             f"batch_{now_utc[:10]}",
             exp_cfg["name"],
-            f"Continuous blind replay ({target_trades} actionable trades/cycle)",
+            f"Continuous blind replay v2.2 ({target_trades} actionable trades/cycle, timeout-proof)",
             "RUNNING",
             now_utc,
             now_utc,
-            "2.0",
+            "2.2",
             config_hash,
-            f"rolling_cursor_every_{exp_cfg['decision_interval_bars']}_bars",
+            f"round_robin_causal_prefilter_every_{exp_cfg['decision_interval_bars']}_bars",
         ),
     )
     db.conn.commit()
@@ -96,6 +126,9 @@ def run_blind_experiment(
     # Load approved experience notes strictly from non-HOLDOUT past evaluations
     learning_bundle = build_learning_dataset(db, allowed_partitions=("DEV", "VAL"), max_notes=10)
     learning_notes: list[str] = learning_bundle["notes"]
+
+    min_rr = float(ai_cfg.get("min_rr", 1.5))
+    max_risk_pct = float(ai_cfg.get("max_risk_pct", 2.5))
 
     replay = BlindReplayController(
         db,
@@ -106,12 +139,14 @@ def run_blind_experiment(
     ai = BlindAIAdapter(
         model_id=ai_cfg["model_id"],
         prompt_version=ai_cfg["prompt_version"],
-        timeout_seconds=int(ai_cfg.get("timeout_seconds", 20)),
+        timeout_seconds=int(ai_cfg.get("timeout_seconds", 10)),
+        min_rr=min_rr,
+        max_risk_pct=max_risk_pct,
     )
     validator = DecisionValidator(
         db,
-        min_rr=float(ai_cfg.get("min_rr", 1.5)),
-        max_risk_pct=float(ai_cfg.get("max_risk_pct", 2.5)),
+        min_rr=min_rr,
+        max_risk_pct=max_risk_pct,
     )
     evaluator = IndependentEvaluator(
         db,
@@ -123,30 +158,40 @@ def run_blind_experiment(
         risk_per_trade_pct=float(exec_cfg["risk_per_trade_pct"]),
     )
 
-    symbols = ["SYNTH_01", "SYNTH_02"] if synthetic_demo else list(exp_cfg["instruments"])
+    symbols = (
+        ["SYNTH_01", "SYNTH_02", "SYNTH_03", "SYNTH_04"]
+        if synthetic_demo
+        else list(exp_cfg["instruments"])
+    )
     warmup = int(exp_cfg["warmup_bars"])
     step = int(exp_cfg["decision_interval_bars"])
     max_hold = int(exec_cfg["max_hold_bars"])
-    max_scan = int(exp_cfg.get("max_scan_bars_per_run", 120))
+    max_scan = int(exp_cfg.get("max_scan_bars_per_run", 600))
+    max_llm_calls = int(exp_cfg.get("max_llm_calls_per_run", 20))
+    max_consecutive_llm_holds = int(exp_cfg.get("max_consecutive_llm_holds", 5))
+    max_runtime_seconds = float(exp_cfg.get("max_runtime_seconds", 300))
+
+    print(
+        f"[LAB] Starting {exp_id} | target={target_trades} trades | "
+        f"symbols={len(symbols)} | budget={max_runtime_seconds:.0f}s",
+        flush=True,
+    )
 
     # Fetch broader market benchmark (SPY) once for causal market context
     bench_df: pd.DataFrame | None = None
     if synthetic_demo:
-        bench_df = make_synthetic_bars("BENCH", bars=260, seed=99)
+        bench_df = make_synthetic_bars("BENCH", bars=320, seed=99)
     else:
         bench_df = fetch_yahoo_history("SPY", interval=exp_cfg["timeframe"], range_period="1y")
 
+    # Pre-load and register all eligible symbols for Round-Robin rotation
     c_path = Path(cursor_path)
     cursor_map = _load_cursor(c_path)
-    actionable_completed = 0
-    scanned_total = 0
+    symbol_states: list[dict[str, Any]] = []
 
     for idx, sym in enumerate(symbols, start=1):
-        if actionable_completed >= target_trades or scanned_total >= max_scan:
-            break
-
         raw_df = (
-            make_synthetic_bars(sym, bars=260, seed=42 + idx)
+            make_synthetic_bars(sym, bars=320, seed=42 + idx)
             if synthetic_demo
             else (
                 bench_df
@@ -165,40 +210,129 @@ def run_blind_experiment(
             timeframe=exp_cfg["timeframe"],
             raw_df=raw_df,
         )
-
         max_bar_idx = len(norm_df) - max_hold - 1
         start_bar = int(cursor_map.get(sym, warmup))
-        if start_bar >= max_bar_idx:
+        if start_bar >= max_bar_idx or start_bar < warmup:
             start_bar = warmup
 
-        bar_i = start_bar
-        while bar_i < max_bar_idx and actionable_completed < target_trades and scanned_total < max_scan:
-            cutoff_ts = norm_df.iloc[bar_i]["timestamp"]
-            bar_i += step
-            scanned_total += 1
-            cursor_map[sym] = bar_i
+        symbol_states.append(
+            {
+                "sym": sym,
+                "alias": f"ASSET_{idx:02d}",
+                "dataset_id": dataset_id,
+                "norm_df": norm_df,
+                "bar_i": start_bar,
+                "max_bar_idx": max_bar_idx,
+            }
+        )
+
+    print(
+        f"[LAB] Loaded {len(symbol_states)}/{len(symbols)} datasets in {time.monotonic() - run_start:.1f}s.",
+        flush=True,
+    )
+
+    actionable_completed = 0
+    scanned_total = 0
+    llm_calls_used = 0
+    consecutive_llm_holds = 0
+    llm_paused_for_cycle = False
+    per_symbol_scan_cap = 20
+
+    # Round-Robin loop across all 10 instruments until target_trades (10) completed
+    while symbol_states and actionable_completed < target_trades and scanned_total < max_scan:
+        if (time.monotonic() - run_start) >= max_runtime_seconds:
+            print(
+                f"[LAB] Hard runtime budget ({max_runtime_seconds:.0f}s) reached; finalizing cleanly.",
+                flush=True,
+            )
+            break
+
+        made_progress = False
+        for state in symbol_states:
+            elapsed = time.monotonic() - run_start
+            if actionable_completed >= target_trades or scanned_total >= max_scan or elapsed >= max_runtime_seconds:
+                break
+
+            sym = state["sym"]
+            norm_df: pd.DataFrame = state["norm_df"]
+            max_bar_idx: int = state["max_bar_idx"]
+
+            found_active_bar = False
+            local_scans = 0
+            cutoff_ts = None
+
+            while local_scans < per_symbol_scan_cap and scanned_total < max_scan:
+                if state["bar_i"] >= max_bar_idx:
+                    state["bar_i"] = warmup
+                bar_idx = state["bar_i"]
+                cutoff_ts = norm_df.iloc[bar_idx]["timestamp"]
+                state["bar_i"] = bar_idx + step
+                cursor_map[sym] = state["bar_i"]
+                scanned_total += 1
+                local_scans += 1
+                made_progress = True
+
+                prefix_df = norm_df.iloc[: bar_idx + 1]
+                bench_prefix = (
+                    bench_df[bench_df["timestamp"] <= cutoff_ts]
+                    if bench_df is not None
+                    else None
+                )
+                if _passes_causal_prefilter(prefix_df, bench_prefix):
+                    found_active_bar = True
+                    break
+
+            if not found_active_bar or cutoff_ts is None:
+                continue
 
             snap = replay.build_snapshot(
                 experiment_id=exp_id,
-                dataset_id=dataset_id,
+                dataset_id=state["dataset_id"],
                 real_instrument=sym,
                 timeframe=exp_cfg["timeframe"],
                 full_df=norm_df,
                 cutoff_ts=cutoff_ts,
                 lookback_bars=warmup,
-                asset_alias=f"ASSET_{idx:02d}",
+                asset_alias=state["alias"],
                 benchmark_df=bench_df,
             )
+
+            # Automatically switch to fast deterministic engine if LLM budget/time/HOLD cap is reached
+            llm_time_ok = (time.monotonic() - run_start) < (max_runtime_seconds * 0.65)
+            allow_llm_now = (
+                use_llm
+                and not llm_paused_for_cycle
+                and llm_time_ok
+                and (llm_calls_used < max_llm_calls)
+            )
+            if allow_llm_now:
+                llm_calls_used += 1
+
             model_used, raw_resp, payload = ai.get_decision(
                 snap,
-                use_llm=use_llm,
+                use_llm=allow_llm_now,
                 learning_notes=learning_notes,
             )
+
+            dec_side = str(payload.get("decision", "HOLD")).upper()
+            if allow_llm_now and not model_used.startswith("deterministic:"):
+                if dec_side == "HOLD":
+                    consecutive_llm_holds += 1
+                    if consecutive_llm_holds >= max_consecutive_llm_holds:
+                        llm_paused_for_cycle = True
+                        print(
+                            f"[LAB] LLM returned {consecutive_llm_holds} consecutive HOLDs; "
+                            "switching to deterministic engine to finish 10-trade cycle.",
+                            flush=True,
+                        )
+                else:
+                    consecutive_llm_holds = 0
+
             try:
                 decision_id = validator.validate_and_commit(
                     snap=snap,
                     model_id=model_used,
-                    model_version="v2.0",
+                    model_version="v2.2",
                     prompt_version=ai_cfg["prompt_version"],
                     raw_response=raw_resp,
                     payload=payload,
@@ -208,7 +342,7 @@ def run_blind_experiment(
                 db.log_audit_event(
                     audit_event_id=f"aud_{uuid.uuid4().hex[:10]}",
                     actor_type="VALIDATOR",
-                    actor_id="validator-v2",
+                    actor_id="validator-v2.2",
                     event_type="DECISION_REJECTED",
                     entity_type="test_case",
                     entity_id=snap.test_id,
@@ -220,7 +354,6 @@ def run_blind_experiment(
             dec_row = db.conn.execute(
                 "SELECT * FROM decision_records WHERE decision_id = ?", (decision_id,)
             ).fetchone()
-            dec_side = str(payload.get("decision", "HOLD")).upper()
 
             if dec_side in ("BUY", "SELL"):
                 send_training_telegram(format_blind_case_message(snap), channel="training")
@@ -254,6 +387,12 @@ def run_blind_experiment(
                     """,
                     (eval_id,),
                 ).fetchone()
+                print(
+                    f"[LAB] Trade {actionable_completed}/{target_trades} | {sym} ({dec_side}) | "
+                    f"model={model_used} | exit={ev_row['exit_reason']} | "
+                    f"net=${float(ev_row['net_pnl']):+.2f} | t={time.monotonic() - run_start:.1f}s",
+                    flush=True,
+                )
                 send_training_telegram(
                     format_evaluation_result_message(
                         test_id=snap.test_id,
@@ -268,6 +407,9 @@ def run_blind_experiment(
                     channel="evaluation",
                 )
 
+        if not made_progress:
+            break
+
     _save_cursor(c_path, cursor_map)
 
     db.conn.execute(
@@ -279,7 +421,7 @@ def run_blind_experiment(
     report = generate_full_report(db, experiment_id=exp_id)
     risk_usd = float(exec_cfg["initial_capital_usd"]) * (float(exec_cfg["risk_per_trade_pct"]) / 100.0)
 
-    # Export Daily Performance Sheet (CSV + Excel .xlsx) saved in repo
+    # Export cumulative Daily Performance Sheet (CSV + Excel .xlsx) saved in repo
     export_daily_performance_sheets(
         db,
         csv_path=csv_log_path,
@@ -300,6 +442,10 @@ def run_blind_experiment(
     else:
         send_training_telegram(caption, channel="evaluation")
 
+    print(
+        f"[LAB] Completed {exp_id}: {actionable_completed} trades in {time.monotonic() - run_start:.1f}s.",
+        flush=True,
+    )
     db.close()
     return report
 
