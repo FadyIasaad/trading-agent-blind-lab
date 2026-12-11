@@ -1,0 +1,30 @@
+experiment:
+  name: "Blind-Replay-v1"
+  timeframe: "1h"
+  instruments: ["SPY", "QQQ", "NVDA", "AAPL", "MSFT"]
+  warmup_bars: 60
+  decision_interval_bars: 4
+  anonymize_symbols_and_dates: true
+  allow_overlapping_cases: false
+
+partitions:
+  dev_end_utc: "2025-12-31T23:59:59Z"
+  val_end_utc: "2026-06-30T23:59:59Z"
+  # Anything after val_end_utc is strictly reserved for HOLDOUT
+
+execution_rules:
+  entry_model: "next_bar_open"
+  max_hold_bars: 12
+  fee_bps_per_side: 1.0
+  slippage_bps_per_side: 3.0
+  spread_bps: 2.0
+  both_touched_policy: "SL_FIRST_AMBIGUOUS"
+  initial_capital_usd: 10000.0
+  risk_per_trade_pct: 1.0
+
+ai:
+  model_id: "gemini-2.5-flash"
+  prompt_version: "blind-prompt-v1.0"
+  timeout_seconds: 20
+  min_rr: 1.2
+  max_risk_pct: 3.0
