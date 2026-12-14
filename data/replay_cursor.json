@@ -1,12 +1,12 @@
 {
-  "SPY": 90,
-  "QQQ": 90,
-  "NVDA": 90,
-  "AAPL": 99,
-  "MSFT": 90,
-  "AMD": 87,
-  "META": 81,
-  "AMZN": 81,
-  "TSLA": 78,
-  "GOOGL": 78
+  "SPY": 96,
+  "QQQ": 99,
+  "NVDA": 99,
+  "AAPL": 105,
+  "MSFT": 96,
+  "AMD": 93,
+  "META": 87,
+  "AMZN": 84,
+  "TSLA": 81,
+  "GOOGL": 84
 }
